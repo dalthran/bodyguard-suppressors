@@ -8,9 +8,11 @@ machine pistol or a sidearm SMG, nothing the game makes them carry
 visibly — and their suppression **follows your current gun**: draw a
 suppressed gun and the squad gets Aftermath suppressors, draw a loud
 gun and the suppressors come off (the ES18's stock compensator goes
-back on). Holstering is sticky — the last gun state stands until you
-draw another gun — and flips are debounced (500 ms default) so
-weapon-wheel flicking doesn't churn the squad. No Kerosene fork, so
+back on). Holstering is sticky for suppression — the last gun state
+stands until you draw another gun — but the squad also **matches
+your holster**: holster your gun and guards put theirs away, draw
+and they draw. Flips are debounced (500 ms default) so weapon-wheel
+flicking doesn't churn the squad. No Kerosene fork, so
 Kerosene updates don't overwrite it.
 
 ## Loadout pool
@@ -45,6 +47,7 @@ No file = defaults. Read once at load; restart to apply edits.
 mode = follow            ; follow | always_suppressed | always_loud
 guns = ES18, K17, DSG, W10, TYPE9
 debounce_ms = 500
+match_holster = true
 ```
 
 - `mode`: `follow` mirrors your current gun (above);
@@ -56,13 +59,28 @@ debounce_ms = 500
   names are logged and ignored; an empty/invalid list keeps the pool.
 - `debounce_ms`: how long your new gun state must hold before the
   squad flips (0–5000).
+- `match_holster`: guards holster/draw with you (default on, every
+  mode). A guard only holsters once his loadout and suppressor state
+  are confirmed — fitting needs the gun in hand, so a squad hired
+  while you're holstered draws briefly, gets fitted, then puts guns
+  away. Never holsters a guard who is shooting, in melee, responding
+  to a threat (e.g. a Companion Overhaul kill order), or in a
+  vehicle, or while you're wanted; if a fight starts, Kerosene's AI
+  draws on its own and the mod re-checks every few seconds instead
+  of fighting it. A guard who just drew gets a 2.5 s grace before
+  holster matching may act, then threat/shooting/melee are
+  rechecked — a Companion Overhaul kill order draws him before the
+  threat flag necessarily lands. Holster attempts are bounded
+  (3 per flip) in case Kerosene keeps re-drawing a guard at idle.
 
 ## How it works
 
 - Player state is polled every scan (250 ms in follow mode, even when
   settled, so a weapon swap is noticed promptly; 1 s idle otherwise).
-  A flip wakes the whole squad at once, but the per-scan service cap
-  still spreads the work. Loud guards have the known suppressor part
+  A flip wakes the squad staggered and services one guard per 100 ms
+  transition scan (known fitted part removed directly, ES18
+  compensator refit deferred ~1.5 s), so a suppressed→loud swap
+  doesn't hitch on clustered weapon-object rebuilds. Loud guards have the known suppressor part
   (Aftermath/alt/cached) removed from the weapon object — unknown mods
   are never stripped hunting for one — and the ES18's compensator is
   refitted. Scans every 250 ms while any guard is still being
@@ -86,20 +104,38 @@ debounce_ms = 500
   (vise-menu's `submit_weapon_acquire`, ported verbatim: resolve CPed,
   ECS id at +0x9C, `CInventory`, submit to `inv+0x190`; RVAs are
   1.0.2.1-specific and fingerprint-gated via host `target_image`).
-  Stages: tx → strip longarm/class-1 then tx → strip all classes then
+  Stages: tx → strip longarm/class-1 then tx → strip class-2 then
   tx → legacy fit=2. Carry caps still apply to tx validate, hence the
-  strip staging. An SEH fault in the tx disables that route for the
-  session. (`GIVE_LOADOUT_TO_PED` is still deliberately not called.)
-  Only one pilot guard goes past stage 0 until a grant actually lands,
-  attempts are serialized (inventory-tx one per 500 ms globally; the
-  legacy give-item route keeps 3 s) with backoff, and if
-  every route is refused the guard is re-armed with the Stealth cheat
-  collection (the proven NPC route Kerosene itself uses), his current
-  gun is suppressed as a fallback, and grants pause for 3 minutes
-  before retrying on the next pool gun — no endless rotation. Once the
-  assigned gun is owned, other carry classes are removed
-  (`_REMOVE_ALL_PED_WEAPONS_OF_CATEGORY`), the gun is made current and
-  its ammo refilled.
+  strip staging. Transactions return typed outcomes: only a refused
+  submit may enter a strip stage, strip stages preflight first
+  (identity, known current weapon, tx target resolves, free tx
+  slot), and each carry class is stripped at most once per
+  assignment — a guard whose inventory cannot accept the
+  replacement keeps his weapon and goes to the legacy swap /
+  recovery instead. In-flight tx buffers are quarantined until
+  ownership is verified (60 s expiry); grants defer rather than
+  overwrite a slot. An SEH fault in the tx disables that route for
+  the session. (`GIVE_LOADOUT_TO_PED` is still deliberately not
+  called.)
+  Only one pilot guard goes past stage 0 until a grant is verified
+  owned (an accepted/enqueued grant proves nothing; losing the pilot
+  elects a new one), attempts are serialized (inventory-tx one per
+  500 ms globally; the legacy give-item route keeps 3 s) with
+  backoff. Strip stages only run when the tx route is actually
+  available — otherwise the ladder jumps to the legacy swap, which
+  removes nothing without replacing it. If every route is refused
+  (or accepted but never lands), recovery starts immediately: the
+  Stealth cheat collection is requested, its result checked, and a
+  gun in hand verified before the log claims re-armed; grants pause
+  for 3 minutes before retrying on the next pool gun — rotations
+  are capped (2), after which the guard stays on his fallback
+  weapon instead of cycling the ladder. Once the assigned gun is
+  owned, extras are removed
+  targeted by GUID, the gun is made current and its ammo refilled.
+  Identity is revalidated before every equipment edit, so the
+  current player, the partner, and dismissed followers are never
+  touched, and failed native queries read as "unknown" (no edit),
+  never as loud/absent.
 - Extra-weapon cleanup (v0.5.0): the fists spec
   (`weaponspec_unarmed_default`, `0x5595784F`) occupies an attach slot
   on every guard and is excluded — in v0.4.0 it counted as an "extra
@@ -130,7 +166,12 @@ debounce_ms = 500
   if the assigned gun isn't silenced
   (`WEAPON::_IS_PED_CURRENT_WEAPON_SILENCED`), the plugin enumerates
   that weapon's valid modifications and trials them on the weapon
-  object until one silences it, removing the non-suppressor trials.
+  object until one silences it; trials confirm on a later service
+  (delayed confirm, one presence probe debited per service) and
+  non-suppressor trials are removed only after that deadline.
+  Known/cached suppressor adds are likewise bounded: one
+  outstanding add per guard/weapon-object/part, deadline set once,
+  at most 3 adds per candidate.
   `_GET_MODIFICATIONS_OF_WEAPON_ITEM` returned no list in game
   (v0.3.0), so v0.4.0 logs the distinguishing failure values
   (status/ret/buf/header + sibling ammo-types probe), relaxes the
@@ -167,43 +208,83 @@ Run `.\build.cmd` (Visual Studio C++ toolchain), then copy
 - `pool <name> ... usable=1` — candidate passed valid/concealable checks.
 - `game base ... fingerprint ok; inventory-tx route armed` — tx route
   available (mismatch line instead = wrong build, tx/catalog off).
-- `guard ... assigned <name>` then `give <name> stage N <route>
-  accepted=1 txStage=0` — tx enqueued (note stage/route). txStage:
-  1 fault (route disabled), 2 no CPed, 3 no inventory component,
-  4 tx refused/sentinel, 5 route unavailable. `accepted=1` is
-  enqueue only; ownership follows via `loadout confirmed`.
-- `config loaded: mode=... guns=[...] debounce=...ms` (or `no config
-  ini; defaults`) at startup; `player weapon <hash> suppressed|loud;
-  guards -> ...` on every squad flip.
-- `loadout confirmed: <name> only`, then `Aftermath suppressor ...
-  fitted on <name>` and `guard ... weapon <hash> silenced` — full
-  success. Loud flip: `removed suppressor ... (following player)`,
-  ES18 `restored stock muzzle 9377E92E ...`, then `weapon <hash> loud`. ES18 first logs `removed stock muzzle 9377E92E ... before
-  fitting`. `... fitted, awaiting silenced confirm` / `not silenced
-  yet (check N/3)` / `add refused (N/3)` are the bounded retries;
-  `giving up on this part` (then Deever Tech, then discovery) is the
-  exhausted path. `perf scan X.XXms` lines (only if a scan exceeds
-  3 ms, at most every 10 s) are the hitch profile.
+- `give <name> stage N <route>
+  enqueued=1 txOutcome=enqueued (ownership unverified)` — tx
+  enqueued (note stage/route; only the selected route's fields are
+  logged). txOutcome: enqueued, refused (sentinel unchanged, may
+  strip), fault (route disabled), no-cped, no-inventory,
+  unavailable, slot-exhausted (deferred, no attempt burned).
+  Enqueued is not owned;
+  `grant route proven: ... verified owning ...` and `loadout
+  confirmed` are the verified lines. `tx route unavailable ...
+  skipping to legacy swap (no strip)` means no strip happened.
+- `config loaded: mode=... guns=[...] debounce=...ms
+  match_holster=on|off` (or `no config ini; defaults`) at startup;
+  `player weapon <hash> suppressed|loud; guards -> ...` on every
+  suppression flip; `player holstered|drew (<hash>); guards ->
+  holster|draw`, then per guard `holstering <name> (attempt N/3)` /
+  `holstered` (or `holster won't take ... accepting gun out`).
+- `loadout confirmed: <name> only` (or `+ accepted extra <hash>`),
+  then `Aftermath suppressor ... fitted on <name> (verified)` and
+  `guard ... weapon <hash> silenced` — full success. Loud flip:
+  `removed suppressor ... (verified absent, following player)`,
+  ES18 `stock muzzle 9377E92E restore ... requested` then `restore
+  verified`, then `weapon <hash> loud`. ES18 first logs `removed
+  stock muzzle 9377E92E ... (verified absent)`. `... fitted,
+  awaiting silenced confirm` / `not silenced yet (check N/3)` /
+  `add refused (N/3)` / `removal refused/still present (N/3)` are
+  the bounded retries; `giving up on this part for this guard`
+  (then Deever Tech, then discovery) and `will not come off;
+  accepting` are the exhausted paths. `perf scan X.XXms (discovery
+  .. prune .. service ..)` lines (only if a scan exceeds 3 ms, at
+  most every 10 s) are the hitch profile.
 - `extra weapon ... remove-by-guid attempt N` (max 3, spaced) then
   either silence or `extra weapon ... persists; accepting it` — no
   more strip/re-grant loop, no per-cycle log flood.
-- `stripped longarm/class-1 ...` / `stripped all carry classes ...` —
-  ladder stages 1/2 freeing carry slots before granting.
+- `stripped carry classes mask=... (preflight ready, once per
+  assignment)` — ladder stages 1/2 freeing carry slots before
+  granting; `tx preflight ... no strip` means the guard could not
+  accept a replacement and kept his weapon.
 - `weapon ... mod-list fail: status= ret= buf= hdr[...] ammo-probe
   ...` — why native mod enumeration failed; `mod catalog count=...`
   then `catalog scan done: N accepted mods` / `discovered suppressor
   ... via catalog` — the fallback route working.
-- `all grant routes refused ... re-armed Stealth collection,
-  suppressing current gun, grants paused 180s` — every route refused;
-  guards keep a (suppressed) collection gun and grants retry later.
-  Send the log lines around it.
+- `grant recovery for <name> (<why>, original weapon <hash>);
+  grants paused 180s`, then `fallback Stealth collection requested
+  attempt N/3 ... verifying next service` and `fallback armed:
+  holding <hash>` — every route refused; recovery is only claimed
+  once a gun is verified in hand. Send the log lines around it.
+- `guard ... no longer a current guard ... dropping without
+  touching equipment` / `protagonist changed; dropping N cached
+  guards` — identity revalidation doing its job after a dismissal
+  or character switch.
 - No more per-attempt log flood: grants log on stage entry/success
   only, and `perf hitch` lines should be gone or rare.
 
 ## Status / caveats
 
-- v0.8.0 (follow-player + config ini) is compile- and fake-host-
-  tested, not yet in-game tested. v0.7.0 verified in game 2026-12-18:
+- v0.9.4 (fresh re-review pass: unknown-query handling in loadout
+  enforcement and the extra scan, group-discovery counting,
+  nearby reject-cache on transient failures, per-weapon/object
+  suppressor give-up reset, config ';' comment fix) is
+  host-compile-tested only (g++ -Wall -Wextra -Werror clean,
+  exports checked), not yet in-game tested.
+- v0.9.3 (R2 audit pass) is host-compile- and fake-host-tested
+  (audit probe: M2/H3/M4/M5/M12/L1 pass; tx-slot quarantine,
+  delayed trial confirm, holster grace, fallback cap and NaN
+  rejection covered), not yet in-game tested. v0.9.1 (review
+  safety/perf pass) is compile- and fake-host-tested
+  (partner-role guard untouched, protagonist-change invalidation,
+  no strip with the tx route down, pilot re-election, bounded loud
+  refusal, holster draw→holster→draw), not yet in-game tested.
+  v0.9.0 (holster matching) is compile- and fake-host-tested
+  (draw→holster→draw, wanted gate), not yet in-game tested: the
+  open question is whether selecting the fists spec as current
+  visibly holsters a Kerosene guard and whether Kerosene re-draws
+  him at idle (bounded attempts + log lines cover both). v0.8.1
+  verified in game 2026-12-18: no hitching, guards follow the
+  player's suppressed status correctly. v0.7.0
+  verified in game:
   all guards suppressed (ES18 included), suppressors applied almost
   instantly, FPS fine. Earlier versions iterated through grant-route refusals
   (v0.2.0/v0.3.0), the fists-spec re-grant loop (v0.4.0), the
@@ -212,7 +293,8 @@ Run `.\build.cmd` (Visual Studio C++ toolchain), then copy
 - Trial-fitting briefly adds/removes other mods (sights, mags, …)
   on first discovery per weapon type; they are removed again unless
   one of them is the suppressor.
-- Guards keep the assigned gun current; a persistent extra sidearm
+- Guards keep the assigned gun current while drawn (holstered, it
+  stays owned/concealed); a persistent extra sidearm
   is accepted rather than looped on, and a dropped-weapon pickup is
   removed targeted-by-GUID on the next services (bounded attempts).
 - Follow mode reads any non-unarmed current weapon: melee/throwables
