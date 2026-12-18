@@ -3,13 +3,19 @@
 Kerosene's Bodyguards > Weapons menu only offers the game's cheat
 collections (Basic / Gunslinger / Heavy / Stealth / Unarmed), and even
 "Stealth" spawns unsuppressed long guns. This companion ASI replaces
-every bodyguard's loadout with **one suppressed, concealable automatic**
-— a machine pistol or a sidearm SMG, nothing the game makes them carry
-visibly. No Kerosene fork, so Kerosene updates don't overwrite it.
+every bodyguard's loadout with **one concealable automatic** — a
+machine pistol or a sidearm SMG, nothing the game makes them carry
+visibly — and their suppression **follows your current gun**: draw a
+suppressed gun and the squad gets Aftermath suppressors, draw a loud
+gun and the suppressors come off (the ES18's stock compensator goes
+back on). Holstering is sticky — the last gun state stands until you
+draw another gun — and flips are debounced (500 ms default) so
+weapon-wheel flicking doesn't churn the squad. No Kerosene fork, so
+Kerosene updates don't overwrite it.
 
 ## Loadout pool
 
-Guards are assigned round-robin, so a squad carries a mix:
+Guards are assigned round-robin, so a squad carries a mix (configurable, see below):
 
 | Weapon | Type | Suppressor fitted |
 | --- | --- | --- |
@@ -30,10 +36,37 @@ pool gun is used, the plugin re-checks it with the game's own
 (and `WEAPON::_IS_WEAPON_S_M_G` for the SMGs), so a data change can't
 silently put a longarm back on a guard.
 
+## Config (optional)
+
+`bodyguard-suppressors.ini` beside the ASI (`vodka-win64\plugins\`).
+No file = defaults. Read once at load; restart to apply edits.
+
+```ini
+mode = follow            ; follow | always_suppressed | always_loud
+guns = ES18, K17, DSG, W10, TYPE9
+debounce_ms = 500
+```
+
+- `mode`: `follow` mirrors your current gun (above);
+  `always_suppressed` is the pre-0.8.0 behavior; `always_loud` never
+  suppresses. (`follow_player = false` also works = always_suppressed.)
+- `guns`: the pool, assigned round-robin. Subset, order, and
+  duplicates (weighting) allowed — e.g. `guns = W10, W10, ES18`, or
+  `guns = TYPE9` for a uniform squad. `all` = full pool. Unknown
+  names are logged and ignored; an empty/invalid list keeps the pool.
+- `debounce_ms`: how long your new gun state must hold before the
+  squad flips (0–5000).
+
 ## How it works
 
-- Scans every 250 ms while any guard is still being armed/suppressed,
-  1 s when settled; guard discovery (player's ped group) every 1 s.
+- Player state is polled every scan (250 ms in follow mode, even when
+  settled, so a weapon swap is noticed promptly; 1 s idle otherwise).
+  A flip wakes the whole squad at once, but the per-scan service cap
+  still spreads the work. Loud guards have the known suppressor part
+  (Aftermath/alt/cached) removed from the weapon object — unknown mods
+  are never stripped hunting for one — and the ES18's compensator is
+  refitted. Scans every 250 ms while any guard is still being
+  armed/matched to the desired state, 1 s when settled otherwise; guard discovery (player's ped group) every 1 s.
   The nearby-ped fallback (relationship + home group both `PLAYER`,
   where Kerosene moves hired/recruited guards) only runs when the
   group path finds nobody, at most every 15 s, with a reject cache
@@ -116,10 +149,12 @@ Game build 1.0.2.1.
 
 1. Download `bodyguard-suppressors.asi` from the latest release.
 2. With the game closed, copy it into your `vodka-win64\plugins\`
-   folder.
+   folder. Optionally copy `bodyguard-suppressors.ini` beside it and
+   edit (see Config).
 3. Launch, hire/recruit guards in Kerosene (any guard type, any
-   Weapons setting — it gets replaced). Suppressors apply almost
-   instantly.
+   Weapons setting — it gets replaced). Draw a suppressed gun and
+   suppressors apply almost instantly; draw a loud gun and they come
+   off.
 
 ## Build from source
 
@@ -137,9 +172,13 @@ Run `.\build.cmd` (Visual Studio C++ toolchain), then copy
   1 fault (route disabled), 2 no CPed, 3 no inventory component,
   4 tx refused/sentinel, 5 route unavailable. `accepted=1` is
   enqueue only; ownership follows via `loadout confirmed`.
+- `config loaded: mode=... guns=[...] debounce=...ms` (or `no config
+  ini; defaults`) at startup; `player weapon <hash> suppressed|loud;
+  guards -> ...` on every squad flip.
 - `loadout confirmed: <name> only`, then `Aftermath suppressor ...
   fitted on <name>` and `guard ... weapon <hash> silenced` — full
-  success. ES18 first logs `removed stock muzzle 9377E92E ... before
+  success. Loud flip: `removed suppressor ... (following player)`,
+  ES18 `restored stock muzzle 9377E92E ...`, then `weapon <hash> loud`. ES18 first logs `removed stock muzzle 9377E92E ... before
   fitting`. `... fitted, awaiting silenced confirm` / `not silenced
   yet (check N/3)` / `add refused (N/3)` are the bounded retries;
   `giving up on this part` (then Deever Tech, then discovery) is the
@@ -163,9 +202,10 @@ Run `.\build.cmd` (Visual Studio C++ toolchain), then copy
 
 ## Status / caveats
 
-- v0.7.0 verified in game 2026-12-18: all guards suppressed
-  (ES18 included), suppressors applied almost instantly, FPS
-  fine. Earlier versions iterated through grant-route refusals
+- v0.8.0 (follow-player + config ini) is compile- and fake-host-
+  tested, not yet in-game tested. v0.7.0 verified in game 2026-12-18:
+  all guards suppressed (ES18 included), suppressors applied almost
+  instantly, FPS fine. Earlier versions iterated through grant-route refusals
   (v0.2.0/v0.3.0), the fists-spec re-grant loop (v0.4.0), the
   ES18 stock compensator (v0.5.0), and slow load-in (v0.6.0);
   see the notes above for how each was fixed.
@@ -175,3 +215,7 @@ Run `.\build.cmd` (Visual Studio C++ toolchain), then copy
 - Guards keep the assigned gun current; a persistent extra sidearm
   is accepted rather than looped on, and a dropped-weapon pickup is
   removed targeted-by-GUID on the next services (bounded attempts).
+- Follow mode reads any non-unarmed current weapon: melee/throwables
+  count as loud. A fallback gun that spawned silenced with an unknown
+  suppressor part can't be made loud (known parts only); that's
+  bounded and logged, not looped on.

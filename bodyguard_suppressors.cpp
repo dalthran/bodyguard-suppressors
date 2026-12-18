@@ -8,10 +8,19 @@
 // near-daily alpha updates, so this companion runs beside it instead:
 // install to vodka-win64\plugins\ next to fish-market.asi.
 //
-// Loadout policy (v0.7.0): every guard gets exactly one suppressed,
-// concealable automatic: a machine pistol or one of the three sidearm
-// SMGs. Guards are assigned round-robin from this pool so a squad carries
-// a mix rather than five copies of the same gun:
+// Loadout policy (v0.8.1): every guard gets exactly one concealable
+// automatic: a machine pistol or one of the three sidearm SMGs. Guards
+// are assigned round-robin from this pool so a squad carries a mix
+// rather than five copies of the same gun. Suppression follows the
+// player by default: draw a suppressed gun and the squad's guns get
+// Aftermath suppressors; draw a loud gun and the suppressors come off
+// (the ES18's stock compensator goes back on). Holstering / going
+// unarmed is sticky -- it does not flip the squad; the last gun state
+// stands until another gun is drawn. Changes are debounced (default
+// 500 ms) so weapon-wheel flicking does not churn the squad. An
+// optional bodyguard-suppressors.ini beside the ASI can pin the mode
+// (follow / always_suppressed / always_loud), pick the gun pool
+// (subset/order/duplicates of the five below), and set the debounce:
 //   Girardi ES18 (burst machine pistol), Klose K17 MCD (full-auto machine
 //   pistol), Deever Tech DSG (burst sidearm SMG), Wortham W-10 (micro
 //   SMG), Zhang Wu Type 9 (machine-pistol SMG).
@@ -125,9 +134,13 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <iterator>
 #include <map>
@@ -149,11 +162,17 @@
 
 namespace {
 
+#if defined(_WIN32)
+HMODULE module{};  // set in DllMain; config ini lives beside the ASI
+#endif
+
 using Word = uint64_t;
 
 // ---- tunables -------------------------------------------------------------
 constexpr uint64_t kScanMs = 1000;         // idle scan gate
 constexpr uint64_t kActiveScanMs = 250;    // scan gate while work pending
+constexpr uint64_t kTransitionScanMs = 100;  // squad flip: 1 guard / scan
+constexpr uint64_t kFlipStaggerMs = 120;     // per-guard flip wake stagger
 constexpr uint64_t kDiscoveryMs = 1000;    // group discovery cadence
 constexpr uint64_t kNearbyMs = 15000;      // nearby fallback, group-empty only
 constexpr size_t kNearbyChecksPerScan = 24;  // candidate native checks cap
@@ -162,8 +181,8 @@ constexpr float kNearbyRangeM = 40.0f;     // fallback detection radius
 constexpr bool kNearbyFallback = true;     // PLAYER-group nearby peds
 constexpr size_t kServicePerScan = 2;      // guards serviced per scan (RR)
 constexpr uint64_t kPendingWakeMs = 400;   // wake-up while a stage settles
-constexpr uint64_t kConfirmedRecheckMs = 10000;  // confirmed+silenced guard
-constexpr uint64_t kFallbackRecheckMs = 15000;   // fallback-suppressed guard
+constexpr uint64_t kConfirmedRecheckMs = 10000;  // guard in desired state
+constexpr uint64_t kFallbackRecheckMs = 15000;   // fallback guard, desired state
 constexpr size_t kMaxTrialModsPerService = 1;  // discovery trial (hitch)
 constexpr size_t kCatalogChunkEntries = 24;  // catalog entries / chunk (was 100)
 constexpr uint64_t kCatalogChunkGapMs = 1500;  // min gap between chunks
@@ -486,7 +505,12 @@ struct GuardState {
     uint32_t aftermathSuppressor = 0;  // Aftermath part for assigned gun
     uint32_t stockMuzzle = 0;    // stock muzzle part to remove before fitting
     uint32_t altSuppressor = 0;  // second suppressor option (ES18 Deever)
-    bool silencedConfirmed = false;  // actual silenced state last service
+    bool stateConfirmed = false;  // gun matches desired suppressed/loud
+    int loudFailures = 0;         // bounded loud-removal failures
+    uint64_t lastLoudFailMs = 0;
+    int stockRestoreAttempts = 0;  // bounded ES18 compensator refits
+    uint64_t stockRestoreAtMs = 0;  // deferred compensator refit (hitch)
+    uint32_t fittedPart = 0;  // suppressor part known fitted (loud fast path)
     uint64_t nextExtraCheckMs = 0;   // confirmed guards: extra scan cadence
     uint32_t loggedNoWeaponObjFor = 0;
     uint32_t loggedEquipFor = 0;
@@ -551,12 +575,25 @@ struct Plugin {
     uintptr_t gameBase = 0;      // fingerprint-gated, for tx/catalog
     bool baseLogged = false;
     bool txDisabled = false;     // SEH fault in tx: off for the session
+    // ---- config (bodyguard-suppressors.ini beside the ASI) -----------
+    enum class Mode { follow, alwaysSuppressed, alwaysLoud };
+    Mode mode = Mode::follow;
+    std::vector<size_t> pool;  // indices into kLoadoutPool, config order
+    uint64_t debounceMs = 500;
+    // Desired squad suppression. Follow mode: mirrors the player's
+    // current gun (sticky while unarmed); default suppressed until the
+    // first gun is observed, which applies immediately.
+    bool desiredSilenced = true;
+    bool desiredKnown = false;
+    std::optional<bool> pendingDesired;
+    uint64_t pendingDesiredSinceMs = 0;
     std::map<uint32_t, std::vector<uint32_t>> acceptedMods;  // weapon->mods
     std::map<uint32_t, size_t> catalogCursor;   // weapon->catalog index
     std::set<uint32_t> catalogDone;             // weapons fully scanned
     bool catalogLogged = false;
 
-    explicit Plugin(const vise_host_api_v1* h) : host(h) {}
+    explicit Plugin(const vise_host_api_v1* h) : host(h) { loadConfig(); }
+    size_t poolSize() const { return pool.size(); }
 
     template <typename... Args>
     void log(const char* format, Args... args) const {
@@ -577,6 +614,210 @@ struct Plugin {
     bool alive(Entity e) const {
         return e && call(nExists, {e.lo, e.hi}).yes() &&
                !call(nDead, {e.lo, e.hi}).yes();
+    }
+
+    // ---- config file ---------------------------------------------------
+    // Optional bodyguard-suppressors.ini beside the ASI (same folder).
+    // Absent/unreadable = defaults (follow player, full pool, 500 ms).
+    //   mode = follow | always_suppressed | always_loud
+    //   follow_player = true | false   (false = always_suppressed;
+    //                                   mode wins if both are set)
+    //   guns = ES18, K17, DSG, W10, TYPE9   (subset/order/duplicates
+    //                                   allowed; "all" = full pool)
+    //   debounce_ms = 500              (0..5000)
+    // Read once at load; restart the game to apply edits.
+    static std::string normKey(std::string v) {
+        std::string out;
+        for (char c : v) {
+            if (c == ' ' || c == '-' || c == '_' || c == '\t') continue;
+            out += char(std::tolower((unsigned char)c));
+        }
+        return out;
+    }
+    static std::string trim(const std::string& v) {
+        const size_t a = v.find_first_not_of(" \t\r\n");
+        if (a == std::string::npos) return {};
+        const size_t b = v.find_last_not_of(" \t\r\n");
+        return v.substr(a, b - a + 1);
+    }
+    void loadConfig() {
+        for (size_t i = 0; i < kLoadoutPoolSize; ++i) pool.push_back(i);
+        std::filesystem::path path = "bodyguard-suppressors.ini";
+#if defined(_WIN32)
+        if (module) {
+            wchar_t buf[MAX_PATH]{};
+            if (GetModuleFileNameW(module, buf, MAX_PATH))
+                path = std::filesystem::path(buf).parent_path() /
+                       "bodyguard-suppressors.ini";
+        }
+#endif
+        std::ifstream in(path);
+        if (!in) {
+            log("%s", "[bodyguard-suppressors] no config ini; defaults "
+                      "(follow player, full pool)");
+            return;
+        }
+        std::optional<Mode> modeSet;
+        std::optional<bool> followSet;
+        std::vector<size_t> guns;
+        bool gunsSet = false;
+        std::string line;
+        while (std::getline(in, line)) {
+            // Strip comments and section headers.
+            for (char mark : {';', '#'})
+                if (const size_t at = line.find(mark);
+                    at != std::string::npos)
+                    line.erase(at);
+            line = trim(line);
+            if (line.empty() || line.front() == '[') continue;
+            const size_t eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            const std::string key = normKey(trim(line.substr(0, eq)));
+            const std::string value = trim(line.substr(eq + 1));
+            const std::string nvalue = normKey(value);
+            if (key == "mode") {
+                if (nvalue == "follow") modeSet = Mode::follow;
+                else if (nvalue == "alwayssuppressed" ||
+                         nvalue == "suppressed")
+                    modeSet = Mode::alwaysSuppressed;
+                else if (nvalue == "alwaysloud" || nvalue == "loud")
+                    modeSet = Mode::alwaysLoud;
+                else
+                    log("[bodyguard-suppressors] config: unknown mode "
+                        "'%s', keeping follow", value.c_str());
+            } else if (key == "followplayer") {
+                if (nvalue == "true" || nvalue == "1" || nvalue == "yes")
+                    followSet = true;
+                else if (nvalue == "false" || nvalue == "0" ||
+                         nvalue == "no")
+                    followSet = false;
+                else
+                    log("[bodyguard-suppressors] config: bad "
+                        "follow_player '%s'", value.c_str());
+            } else if (key == "guns" || key == "pool" ||
+                       key == "loadout") {
+                gunsSet = true;
+                guns.clear();
+                if (nvalue == "all") {
+                    for (size_t i = 0; i < kLoadoutPoolSize; ++i)
+                        guns.push_back(i);
+                    continue;
+                }
+                // Split on commas/whitespace/semicolons.
+                std::string token;
+                auto flush = [&] {
+                    if (token.empty()) return;
+                    const std::string t = normKey(token);
+                    token.clear();
+                    size_t idx = kLoadoutPoolSize;
+                    if (t == "es18" || t == "girardies18") idx = 0;
+                    else if (t == "k17" || t == "klosek17" ||
+                             t == "klosek17mcd") idx = 1;
+                    else if (t == "dsg" || t == "deevertechdsg") idx = 2;
+                    else if (t == "w10" || t == "worthamw10") idx = 3;
+                    else if (t == "type9" || t == "zhangwutype9") idx = 4;
+                    if (idx < kLoadoutPoolSize && guns.size() < 32) guns.push_back(idx);
+                    else
+                        log("[bodyguard-suppressors] config: unknown gun "
+                            "'%s' ignored", t.c_str());
+                };
+                for (char c : value) {
+                    if (c == ',' || c == ';' || c == ' ' || c == '\t')
+                        flush();
+                    else
+                        token += c;
+                }
+                flush();
+            } else if (key == "debouncems" || key == "followdebouncems") {
+                char* end = nullptr;
+                const long v = std::strtol(value.c_str(), &end, 10);
+                if (end != value.c_str())
+                    debounceMs = uint64_t(std::clamp<long>(v, 0, 5000));
+                else
+                    log("[bodyguard-suppressors] config: bad debounce_ms "
+                        "'%s'", value.c_str());
+            } else {
+                log("[bodyguard-suppressors] config: unknown key '%s' "
+                    "ignored", key.c_str());
+            }
+        }
+        if (modeSet) mode = *modeSet;
+        else if (followSet && !*followSet) mode = Mode::alwaysSuppressed;
+        if (gunsSet && !guns.empty()) pool = guns;
+        else if (gunsSet)
+            log("%s", "[bodyguard-suppressors] config: guns empty/"
+                      "invalid, keeping full pool");
+        if (mode == Mode::alwaysSuppressed) {
+            desiredSilenced = true;
+            desiredKnown = true;
+        } else if (mode == Mode::alwaysLoud) {
+            desiredSilenced = false;
+            desiredKnown = true;
+        }
+        char names[256]{};
+        int off = 0;
+        for (size_t idx : pool) {
+            if (off > int(sizeof names) - 32) break;
+            off += std::snprintf(names + off, sizeof names - off, "%s%s",
+                                 off ? ", " : "", kLoadoutPool[idx].name);
+        }
+        log("[bodyguard-suppressors] config loaded: mode=%s guns=[%s] "
+            "debounce=%llums",
+            mode == Mode::follow ? "follow"
+            : mode == Mode::alwaysSuppressed ? "always_suppressed"
+                                             : "always_loud",
+            names, (unsigned long long)debounceMs);
+    }
+
+    // ---- follow the player's suppressed state --------------------------
+    void applyDesired(bool silenced, uint32_t playerWeapon) {
+        desiredSilenced = silenced;
+        desiredKnown = true;
+        pendingDesired.reset();
+        log("[bodyguard-suppressors] player weapon %08X %s; guards -> %s",
+            playerWeapon, silenced ? "suppressed" : "loud",
+            silenced ? "suppressed" : "loud");
+        // Wake the squad staggered, one guard per transition scan.
+        // v0.8.0 woke everyone at once and serviced 2 per 250 ms scan:
+        // two weapon-object component removals (+ ES18 compensator
+        // refit) in one tick was the small hitch on suppressed->loud.
+        size_t flipIndex = 0;
+        for (auto& [guard, st] : guards) {
+            (void)guard;
+            st.stateConfirmed = false;
+            st.announcedWeapon = 0;
+            st.fitPendingPart = 0;
+            st.loudFailures = 0;
+            st.stockRestoreAttempts = 0;
+            st.stockRestoreAtMs = 0;
+            st.nextServiceMs = std::min(
+                st.nextServiceMs, nowMs + flipIndex++ * kFlipStaggerMs);
+        }
+    }
+    void updateDesiredFromPlayer(Entity player) {
+        if (mode != Mode::follow) return;
+        const uint32_t weapon = weaponAt(player, 0);
+        if (weapon == 0 || weapon == kWeaponUnarmed ||
+            weapon == kWeaponSpecUnarmed) {
+            pendingDesired.reset();  // holstered: sticky, keep last state
+            return;
+        }
+        const bool silenced = call(nSilenced, {player.lo, player.hi}).yes();
+        if (!desiredKnown) {  // first gun observed: apply immediately
+            applyDesired(silenced, weapon);
+            return;
+        }
+        if (silenced == desiredSilenced) {
+            pendingDesired.reset();
+            return;
+        }
+        if (!pendingDesired || *pendingDesired != silenced) {
+            pendingDesired = silenced;
+            pendingDesiredSinceMs = nowMs;
+            return;
+        }
+        if (nowMs - pendingDesiredSinceMs >= debounceMs)
+            applyDesired(silenced, weapon);
     }
     // Game base via host target_image, fingerprint-gated: the tx and
     // catalog RVAs are 1.0.2.1-specific, never use them on another build.
@@ -632,7 +873,7 @@ struct Plugin {
         // grant/suppressor paths in one tick (the per-scan service cap
         // spreads them anyway; this just breaks ties).
         it->second.nextServiceMs = nowMs + (nextPoolStart % 5) * 100;
-        it->second.poolStart = nextPoolStart++ % kLoadoutPoolSize;
+        it->second.poolStart = nextPoolStart++ % poolSize();
         log("[bodyguard-suppressors] guard %016llX via %s",
             (unsigned long long)e.hi, source);
         return inserted;
@@ -819,10 +1060,9 @@ struct Plugin {
     // Pick this guard's assigned gun, rotating past unusable candidates
     // and any pool gun already proven to have no suppressor.
     bool assignWeapon(Entity guard, GuardState& st) {
-        for (size_t i = 0; i < kLoadoutPoolSize; ++i) {
-            const LoadoutWeapon& w =
-                kLoadoutPool[(st.poolStart + st.poolOffset + i) %
-                             kLoadoutPoolSize];
+        for (size_t i = 0; i < poolSize(); ++i) {
+            const LoadoutWeapon& w = kLoadoutPool[pool[(
+                st.poolStart + st.poolOffset + i) % poolSize()]];
             if (const auto it = noSuppressorAt.find(w.key);
                 it != noSuppressorAt.end() && nowMs < it->second)
                 continue;  // expiry honored (was a session ban)
@@ -847,7 +1087,7 @@ struct Plugin {
                 st.weapon = 0;
                 st.trialIndex = 0;
                 st.catalogTrial = 0;
-                st.silencedConfirmed = false;
+                st.stateConfirmed = false;
                 st.nextExtraCheckMs = 0;
                 st.loggedNoWeaponObjFor = 0;
                 st.loggedEquipFor = 0;
@@ -1353,8 +1593,9 @@ struct Plugin {
         if (added && call(nSilenced, {guard.lo, guard.hi}).yes()) {
             suppressorFor[weapon] = part;
             failures.erase(weapon);
+            st.fittedPart = part;
             st.fitPendingPart = 0;
-            st.silencedConfirmed = true;
+            st.stateConfirmed = true;
             log("[bodyguard-suppressors] guard %016llX %s suppressor %08X "
                 "fitted on %s",
                 (unsigned long long)guard.hi, label, part, gunName);
@@ -1387,6 +1628,140 @@ struct Plugin {
         return FitResult::pending;
     }
 
+
+    // Desired state is loud (player's gun is unsuppressed, or config
+    // always_loud): take the suppressor off. Known parts only -- pool
+    // Aftermath/alt and the cached discovered suppressor; we never
+    // strip unknown mods hunting for one. ES18 gets its stock
+    // compensator back. Bounded failures, then accept, no churn.
+    bool serviceLoud(Entity guard, GuardState& st, uint32_t weapon) {
+        const LoadoutWeapon* pw = poolWeapon(weapon);
+        if (!call(nSilenced, {guard.lo, guard.hi}).yes()) {
+            st.fitPendingPart = 0;
+            st.fittedPart = 0;
+            st.loudFailures = 0;
+            // Restore the stock muzzle part (ES18 compensator) if the
+            // suppressor fit took it off -- deferred ~1.5 s past the
+            // flip so the refit (another weapon-object rebuild) never
+            // lands in the same tick as the suppressor removal.
+            if (pw && pw->stockMuzzle != 0 &&
+                st.stockRestoreAttempts < kSuppressorMaxFailures &&
+                st.stockRestoreAtMs == 0)
+                st.stockRestoreAtMs = nowMs + 1500;
+            if (pw && pw->stockMuzzle != 0 &&
+                st.stockRestoreAttempts < kSuppressorMaxFailures &&
+                nowMs >= st.stockRestoreAtMs) {
+                const Entity weaponObj =
+                    call(nWeaponEntity, {guard.lo, guard.hi, 0}).entity();
+                if (weaponObj &&
+                    !call(nModOnWeapon, {weaponObj.lo, weaponObj.hi,
+                                         Word(pw->stockMuzzle)})
+                         .yes()) {
+                    ++st.stockRestoreAttempts;
+                    const bool added = addMod(weaponObj, pw->stockMuzzle);
+                    log("[bodyguard-suppressors] guard %016llX restored "
+                        "stock muzzle %08X on %s (add=%d, attempt %d/%d)",
+                        (unsigned long long)guard.hi, pw->stockMuzzle,
+                        pw->name, added ? 1 : 0, st.stockRestoreAttempts,
+                        kSuppressorMaxFailures);
+                    if (added) st.stockRestoreAttempts =
+                        kSuppressorMaxFailures;  // done; confirm next time
+                    st.stateConfirmed = false;
+                    return true;  // let it land / retry bounded
+                }
+                if (weaponObj) st.stockRestoreAttempts =
+                    kSuppressorMaxFailures;  // already back on
+            }
+            st.stateConfirmed = true;
+            st.wakeInMs = st.stockRestoreAtMs > nowMs
+                              ? st.stockRestoreAtMs - nowMs
+                              : kConfirmedRecheckMs;
+            if (st.announcedWeapon != weapon) {
+                st.announcedWeapon = weapon;
+                log("[bodyguard-suppressors] guard %016llX weapon %08X "
+                    "loud (%s)", (unsigned long long)guard.hi, weapon,
+                    st.source);
+            }
+            return true;
+        }
+        st.stateConfirmed = false;
+        const Entity weaponObj =
+            call(nWeaponEntity, {guard.lo, guard.hi, 0}).entity();
+        if (!weaponObj) return true;  // fitting waits, as suppressed path
+        if (st.fittedPart != 0) {
+            // Fast path: we fitted this part, remove exactly it --
+            // no _IS_WEAPON_MOD_ON_WEAPON_OBJECT probe per candidate.
+            const uint32_t part = st.fittedPart;
+            st.fittedPart = 0;
+            st.fitPendingPart = 0;
+            call(nRemoveComponent, {weaponObj.lo, weaponObj.hi, Word(part)});
+            log("[bodyguard-suppressors] guard %016llX removed "
+                "suppressor %08X from weapon %08X (following player)",
+                (unsigned long long)guard.hi, part, weapon);
+            st.loudFailures = 0;
+            // Confirm in the same service when it lands instantly:
+            // saves a whole extra service round per guard on a flip.
+            // Still silenced = pending, not a failure.
+            if (!call(nSilenced, {guard.lo, guard.hi}).yes()) {
+                st.stateConfirmed = true;
+                st.announcedWeapon = weapon;
+                if (pw && pw->stockMuzzle != 0 &&
+                    st.stockRestoreAttempts < kSuppressorMaxFailures) {
+                    st.stockRestoreAtMs = nowMs + 1500;
+                    st.wakeInMs = 1500;
+                }
+            }
+            return true;
+        }
+        uint32_t parts[4]{};
+        size_t nParts = 0;
+        auto addPart = [&](uint32_t part) {
+            if (!part) return;
+            for (size_t i = 0; i < nParts; ++i)
+                if (parts[i] == part) return;
+            parts[nParts++] = part;
+        };
+        if (pw) {
+            addPart(pw->aftermath);
+            addPart(pw->altSuppressor);
+        }
+        if (const auto it = suppressorFor.find(weapon);
+            it != suppressorFor.end())
+            addPart(it->second);
+        addPart(st.fitPendingPart);
+        bool removed = false;
+        for (size_t i = 0; i < nParts; ++i) {
+            if (!call(nModOnWeapon,
+                      {weaponObj.lo, weaponObj.hi, Word(parts[i])})
+                     .yes())
+                continue;
+            call(nRemoveComponent,
+                 {weaponObj.lo, weaponObj.hi, Word(parts[i])});
+            log("[bodyguard-suppressors] guard %016llX removed "
+                "suppressor %08X from weapon %08X (following player)",
+                (unsigned long long)guard.hi, parts[i], weapon);
+            removed = true;
+        }
+        st.fitPendingPart = 0;
+        if (removed) {
+            st.loudFailures = 0;
+            return true;  // confirm unsilenced next service
+        }
+        // Silenced but no known suppressor part is on it (e.g. a
+        // fallback gun that spawned silenced): bounded, time-gated
+        // failures, then accept it rather than churn.
+        if (nowMs - st.lastLoudFailMs < kSuppressorFailureGapMs)
+            return true;
+        st.lastLoudFailMs = nowMs;
+        if (++st.loudFailures >= kSuppressorMaxFailures) {
+            log("[bodyguard-suppressors] guard %016llX weapon %08X "
+                "stays silenced, no known suppressor part; accepting",
+                (unsigned long long)guard.hi, weapon);
+            st.stateConfirmed = true;
+        }
+        return true;
+    }
+
     bool servicePrimary(Entity guard, GuardState& st,
                         bool assignedOnly = true) {
         const uint32_t weapon = weaponAt(guard, 0);
@@ -1399,15 +1774,21 @@ struct Plugin {
             st.weapon = weapon;
             st.trialIndex = 0;
             st.catalogTrial = 0;
-            st.silencedConfirmed = false;
+            st.stateConfirmed = false;
             st.fitPendingPart = 0;
+            st.loudFailures = 0;
+            st.stockRestoreAttempts = 0;
         }
+        if (!desiredSilenced) return serviceLoud(guard, st, weapon);
         if (call(nSilenced, {guard.lo, guard.hi}).yes()) {
-            st.silencedConfirmed = true;
+            st.stateConfirmed = true;
+            if (st.fitPendingPart) st.fittedPart = st.fitPendingPart;
             st.fitPendingPart = 0;
-            if (const LoadoutWeapon* pw = poolWeapon(weapon);
-                pw && !suppressorFor.contains(weapon))
-                suppressorFor[weapon] = pw->aftermath;
+            if (const LoadoutWeapon* pw = poolWeapon(weapon)) {
+                if (!suppressorFor.contains(weapon))
+                    suppressorFor[weapon] = pw->aftermath;
+                if (!st.fittedPart) st.fittedPart = pw->aftermath;
+            }
             if (st.announcedWeapon != weapon) {
                 st.announcedWeapon = weapon;
                 log("[bodyguard-suppressors] guard %016llX weapon %08X "
@@ -1417,7 +1798,7 @@ struct Plugin {
             }
             return true;
         }
-        st.silencedConfirmed = false;
+        st.stateConfirmed = false;
         const Entity weaponObj =
             call(nWeaponEntity, {guard.lo, guard.hi, 0}).entity();
         if (!weaponObj) {
@@ -1457,7 +1838,7 @@ struct Plugin {
                 addMod(weaponObj, it->second);
                 if (call(nSilenced, {guard.lo, guard.hi}).yes()) {
                     st.announcedWeapon = 0;
-                    st.silencedConfirmed = true;
+                    st.stateConfirmed = true;
                     return true;
                 }
                 suppressorFor.erase(it);
@@ -1481,7 +1862,7 @@ struct Plugin {
                         "%08X for %08X via catalog (add=%d)",
                         mod, weapon, added ? 1 : 0);
                     st.announcedWeapon = 0;
-                    st.silencedConfirmed = true;
+                    st.stateConfirmed = true;
                     return true;
                 }
                 if (added ||
@@ -1511,7 +1892,7 @@ struct Plugin {
                     "%08X on %s (add=%d)",
                     it->second, st.assignedName, added ? 1 : 0);
                 st.announcedWeapon = 0;  // announce next scan
-                st.silencedConfirmed = true;
+                st.stateConfirmed = true;
             } else {
                 log("[bodyguard-suppressors] cached suppressor %08X on "
                     "%s did not silence (add=%d); rediscovering",
@@ -1537,7 +1918,7 @@ struct Plugin {
                     "for %s (add=%d)",
                     mod, st.assignedName, added ? 1 : 0);
                 st.announcedWeapon = 0;
-                st.silencedConfirmed = true;
+                st.stateConfirmed = true;
                 return true;
             }
             if (added ||
@@ -1568,30 +1949,41 @@ struct Plugin {
             (st.grantStage > 0 && !grantRouteProven &&
              guard != pilotGuard && !st.loadoutConfirmed);
         if (waitingOnGrant) {
-            // Grants refused/paused/pilot-gated: at least suppress
-            // what he holds instead of burning grant natives.
+            // Grants refused/paused/pilot-gated: at least match the
+            // desired suppressed/loud state on what he holds instead
+            // of burning grant natives.
             servicePrimary(guard, st, /*assignedOnly=*/false);
-            st.nextServiceMs = nowMs + (st.silencedConfirmed
+            st.nextServiceMs = nowMs + (st.stateConfirmed
                                             ? kFallbackRecheckMs
                                             : kScanMs);
             return;
         }
-        if (!enforceLoadout(guard, st)) {
+        // Flip fast path: loadout already confirmed and he still holds
+        // his assigned gun -- skip loadout enforcement entirely and go
+        // straight to the suppressor fit/remove (hitch: fewer natives
+        // in the tick that rebuilds the weapon object).
+        const bool flipFastPath = st.loadoutConfirmed &&
+                                  !st.stateConfirmed &&
+                                  weaponAt(guard, 0) == st.assignedWeapon;
+        if (!flipFastPath && !enforceLoadout(guard, st)) {
             // Wake when the pending stage should have settled
             // (grant landing / equip / removal), not a flat 4 s.
             st.nextServiceMs = nowMs + st.wakeInMs;
             return;
         }
+        st.wakeInMs = kConfirmedRecheckMs;
         if (!servicePrimary(guard, st)) {
             rotateAssignment(guard, st, "no suppressor mod");
             st.nextServiceMs = nowMs + kScanMs;
             return;
         }
-        // Silenced: slow recheck (pickup enforcement still lands
-        // within ~10 s). Unsilenced: prompt wake-up so fit/confirm
-        // stages settle in well under a second each.
-        st.nextServiceMs = nowMs + (st.silencedConfirmed
-                                        ? kConfirmedRecheckMs
+        // In desired state: slow recheck (pickup enforcement still
+        // lands within ~10 s; a player flip wakes everyone at once).
+        // Otherwise prompt wake-up so fit/remove/confirm stages settle
+        // in well under a second each.
+        st.nextServiceMs = nowMs + (st.stateConfirmed
+                                        ? std::min(kConfirmedRecheckMs,
+                                                   st.wakeInMs)
                                         : kPendingWakeMs);
     }
 
@@ -1599,6 +1991,7 @@ struct Plugin {
         const Entity player = call(nPlayerPed).entity();
         if (!alive(player)) return;
         partner = call(nPartnerPed).entity();
+        updateDesiredFromPlayer(player);
         if (nowMs >= nextDiscoveryMs) {
             nextDiscoveryMs = nowMs + kDiscoveryMs;
             if (const auto pos =
@@ -1623,11 +2016,15 @@ struct Plugin {
                                           : std::next(it);
         }
         // Service at most kServicePerScan guards, round-robin, so a
-        // full squad never lands in one tick.
+        // full squad never lands in one tick. During a suppression
+        // flip (loadout confirmed, state not) cap at 1 per scan and
+        // scan faster: one weapon-object rebuild per tick, squad
+        // flipped in well under a second, no hitch.
         if (guards.empty()) return;
+        const size_t cap = flipPending() ? 1 : kServicePerScan;
         size_t serviced = 0;
         const size_t total = guards.size();
-        for (size_t n = 0; n < total && serviced < kServicePerScan; ++n) {
+        for (size_t n = 0; n < total && serviced < cap; ++n) {
             auto it = guards.begin();
             std::advance(it, (serviceCursor + n) % total);
             if (nowMs < it->second.nextServiceMs) continue;
@@ -1638,13 +2035,21 @@ struct Plugin {
                         total;
     }
 
-    // Any guard still being armed/suppressed? Drives the scan rate:
+    // Any guard still being armed / not in the desired state? Drives
+    // the scan rate:
     // fast while a squad is settling, idle otherwise. A fallback
     // guard whose current gun is already silenced counts as settled.
+    bool flipPending() const {
+        for (const auto& [guard, st] : guards) {
+            (void)guard;
+            if (st.loadoutConfirmed && !st.stateConfirmed) return true;
+        }
+        return false;
+    }
     bool workPending() const {
         for (const auto& [guard, st] : guards) {
             (void)guard;
-            if (!st.silencedConfirmed) return true;
+            if (!st.stateConfirmed) return true;
             if (!st.loadoutConfirmed && !st.fallback) return true;
         }
         return false;
@@ -1671,14 +2076,16 @@ struct Plugin {
                     ms, guards.size());
             }
         }
-        nextScanMs = nowMs + (workPending() ? kActiveScanMs : kScanMs);
+        // Follow mode polls at the active rate even when settled, so a
+        // player weapon swap is noticed within ~250 ms (+ debounce).
+        nextScanMs = nowMs + (flipPending() ? kTransitionScanMs
+                              : workPending() || mode == Mode::follow
+                                  ? kActiveScanMs
+                                  : kScanMs);
     }
 };
 
 std::unique_ptr<Plugin> plugin;
-#if defined(_WIN32)
-HMODULE module{};
-#endif
 
 void VISE_CALL onTick(void* user, double dt) {
     auto& p = *static_cast<Plugin*>(user);
@@ -1697,14 +2104,15 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
     if (!info) return VISE_ERR_INVALID_ARG;
     if (plugin) return VISE_ERR_ALREADY_REGISTERED;
     *info = {sizeof(*info), VISE_ABI_MAJOR, VISE_ABI_MINOR,
-             {"bodyguard-suppressors", 21}, {"0.7.0", 5}, {"Christopher", 11}};
+             {"bodyguard-suppressors", 21}, {"0.8.1", 5}, {"Christopher", 11}};
     try {
         auto p = std::make_unique<Plugin>(host);
         const auto s = host->register_tick(host->ctx, onTick, p.get(), &p->tick);
         if (s != VISE_OK) return s;
         plugin = std::move(p);
-        plugin->log("%s", "[bodyguard-suppressors] v0.7.0 ready: concealable "
-                          "machine-pistol/SMG loadouts, suppressed");
+        plugin->log("%s", "[bodyguard-suppressors] v0.8.1 ready: concealable "
+                          "machine-pistol/SMG loadouts, suppression "
+                          "follows player");
         return VISE_OK;
     } catch (...) {
         return VISE_ERR_INTERNAL;

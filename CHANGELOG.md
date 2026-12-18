@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.0 — 2026-12-18
+
+- Suppression follows the player: draw a suppressed gun and guards
+  get Aftermath suppressors; draw a loud gun and suppressors come off
+  (ES18 stock compensator restored). Holstering is sticky; flips are
+  debounced (500 ms default) and wake the squad immediately.
+- Optional `bodyguard-suppressors.ini` beside the ASI: `mode`
+  (follow / always_suppressed / always_loud), `guns` pool (subset,
+  order, duplicates), `debounce_ms`. No file = defaults.
+
 ## 0.7.0 — 2026-12-18
 
 First public release.
