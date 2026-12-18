@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.5 — 2026-12-18
+
+Re-release of 0.9.4 with the built ASI included in the package (the first 0.9.4 upload was source-only). No code changes beyond the version number.
+
 ## 0.9.4 — 2026-12-18
 
 - Fresh skeptical re-review pass (not a redo of the 0.9.1/0.9.3

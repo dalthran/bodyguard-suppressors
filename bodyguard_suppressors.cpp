@@ -3651,13 +3651,13 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
     if (!info) return VISE_ERR_INVALID_ARG;
     if (plugin) return VISE_ERR_ALREADY_REGISTERED;
     *info = {sizeof(*info), VISE_ABI_MAJOR, VISE_ABI_MINOR,
-             {"bodyguard-suppressors", 21}, {"0.9.4", 5}, {"Christopher", 11}};
+             {"bodyguard-suppressors", 21}, {"0.9.5", 5}, {"Christopher", 11}};
     try {
         auto p = std::make_unique<Plugin>(host);
         const auto s = host->register_tick(host->ctx, onTick, p.get(), &p->tick);
         if (s != VISE_OK) return s;
         plugin = std::move(p);
-        plugin->log("%s", "[bodyguard-suppressors] v0.9.4 ready: concealable "
+        plugin->log("%s", "[bodyguard-suppressors] v0.9.5 ready: concealable "
                           "machine-pistol/SMG loadouts, suppression + "
                           "holster follow player");
         return VISE_OK;
